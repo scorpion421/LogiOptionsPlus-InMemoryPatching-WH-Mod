@@ -5,6 +5,12 @@ All notable changes to this project (including the experimental structural-disco
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0-exp10] - 2026-12-05
+
+### Fixed
+- **Logi Options+ 3.0 compatibility and offset-independent tail matching:** Replaced the fixed `+0x28` / `+0x08` member-offset check at the convergence tail with structural C++ object layout rules (bounded positive `disp8`/`disp32` offsets, 8-byte alignment on the reloaded pointer member, non-overlap between the boolean store and pointer reload, and exclusion of `RSP`), restoring automatic patching on Logi Options+ 3.0 (`+0x30`) and future class layout shifts while preserving compatibility with 1.00 through 2.9.
+- **Section-bounded atomic patch verification:** Verified during discovery that the entire 8-byte atomic compare-exchange window stays within the executable section before accepting a candidate site.
+
 ## [3.0.0-exp9] - 2026-11-22
 
 ### Fixed

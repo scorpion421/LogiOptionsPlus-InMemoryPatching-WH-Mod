@@ -4,7 +4,7 @@
 [![Windhawk](https://img.shields.io/badge/Windhawk-mod-blue)](https://windhawk.net/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows&logoColor=white)](#compatibility)
 ![Architecture](https://img.shields.io/badge/arch-amd64-lightgrey)
-![Status](https://img.shields.io/badge/status-experimental%20(v3.0.0--exp9)-orange)
+![Status](https://img.shields.io/badge/status-experimental%20(v3.0.0--exp10)-orange)
 [![Stable build](https://img.shields.io/badge/stable%20build-main%20branch-brightgreen)](https://github.com/scorpion421/LogiOptionsPlus-InMemoryPatching-WH-Mod/tree/main)
 
 > **About this branch:** This is the next-generation **structural-discovery** build. While the [`main` branch](https://github.com/scorpion421/LogiOptionsPlus-InMemoryPatching-WH-Mod/tree/main) relies on hardcoded byte signatures extracted by hand for each Logi Options+ release, this build dynamically derives the patch site from code structure and generates its relay trampoline at runtime.
@@ -65,7 +65,7 @@ Where the stable mod matches exact byte sequences, this build inspects instructi
 .next_or_mismatch:
   32 C0                 ->   xor al, al              (converges here: store result)
 .store:
-  41 88 46 28           ->   mov [r14+0x28], al      <- 6. THE PATCH SITE
+  41 88 46 30           ->   mov [r14+0x30], al      <- 6. THE PATCH SITE (+0x28 prior to 3.0)
   49 8B 7E 08           ->   mov rdi, [r14+0x08]
 ```
 
@@ -74,7 +74,7 @@ Where the stable mod matches exact byte sequences, this build inspects instructi
 3. **Trace length check:** Scans backward to identify `cmp <reg>, anchor_len` (64-bit or 32-bit) followed by a `jne`, confirming the same non-volatile register (or constant-propagated anchor length) is passed as the comparison size argument in `R8`.
 4. **Follow terminal or match target:** Follows the `jne` branch for the terminal link in the chain, or the post-call `je`/`jne` match branch (`test eax, eax` / `test al, al`) for earlier links, landing in the convergence tail.
 5. **Extract pointer setup:** Decodes the preceding Small String Optimization (SSO) triple (`lea rcx` / `cmp` / `cmov rcx`) across both register and stack-memory forms, isolating just those three instructions even when the compiler interleaves non-volatile frame register preloads, and verifies all referenced registers are non-volatile.
-6. **Patch site validation:** Validates the target store (`mov [base+0x28], al`) and subsequent load (`mov reg, [base+0x08]`), ensuring `base` is a non-volatile register.
+6. **Patch site validation:** Validates the verdict store (`mov [base+disp], al`) and subsequent pointer reload (`mov reg, [base+ptr_disp]`) across `disp8` and `disp32` encodings, requiring bounded positive non-overlapping offsets, 8-byte pointer alignment, and a non-volatile object base register (never `RSP`).
 
 ---
 
@@ -122,6 +122,10 @@ Settings can be customized directly in the Windhawk Mod Settings UI:
 ---
 
 ## Changelog
+
+### Version 3.0.0-exp10
+* **Logi Options+ 3.0 compatibility and offset-independent tail matching:** Replaced the fixed `+0x28` / `+0x08` member-offset check at the convergence tail with structural C++ object layout rules (bounded positive `disp8`/`disp32` offsets, 8-byte alignment on the reloaded pointer member, non-overlap between the boolean store and pointer reload, and exclusion of `RSP`), restoring automatic patching on Logi Options+ 3.0 (`+0x30`) and future class layout shifts while preserving compatibility with 1.00 through 2.9.
+* **Section-bounded atomic patch verification:** Verified during discovery that the entire 8-byte atomic compare-exchange window stays within the executable section before accepting a candidate site.
 
 ### Version 3.0.0-exp9
 * **Stub-resident unload synchronization:** Moved the active invocation counter into the runtime stub's permanently mapped data page (incremented right before calling into the mod DLL and decremented after returning) and added a post-unpatch grace period, closing the unload race window during `FreeLibrary`.

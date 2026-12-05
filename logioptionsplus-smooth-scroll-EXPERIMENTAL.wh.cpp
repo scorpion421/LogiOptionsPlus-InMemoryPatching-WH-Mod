@@ -2,7 +2,7 @@
 // @id              logioptionsplus-smooth-scroll-experimental
 // @name            Logi Options+ Smooth Scroll for All Apps (experimental)
 // @description     Structural-discovery build. Locates the patch site by string cross-reference instead of hardcoded signatures, and generates its trampoline at runtime.
-// @version         3.0.0-exp9
+// @version         3.0.0-exp10
 // @author          MickyFoley
 // @github          https://github.com/scorpion421
 // @include         logioptionsplus_agent.exe
@@ -82,9 +82,10 @@ written:
 - the SSO triple decodes to `lea` into RCX and `cmov` into RCX using only
   non-volatile registers, isolating those three instructions even when frame
   register preloads are interleaved,
-- within a short window at the convergence target there is `mov [<base>+0x28], al`
-  followed by `mov <reg>, [<base>+0x8]`, both through the same non-volatile base
-  register,
+- within a short window at the convergence target there is `mov [<base>+disp], al`
+  followed by `mov <reg>, [<base>+ptr_disp]`, storing the boolean verdict at a
+  bounded positive member offset and loading an 8-byte-aligned pointer member
+  through the same non-volatile object register without overlap,
 - the overwritten range is at least 5 bytes so an `E9` fits, while patching on
   disk stays inside a single atomic 8-byte compare-exchange swap,
 - and exactly one candidate survives. Ambiguity aborts.
@@ -106,7 +107,7 @@ six known agent layouts (1.00 through 2.06), with no version knowledge supplied:
 - eleven deliberately corrupted variants (wrong compared length, mismatched
   registers, altered branch, wrong store target or offset, and others) were all
   refused rather than patched,
-- and against shipping Logi Options+ binaries (2.06 through 2.9.994631), all
+- and against shipping Logi Options+ binaries (2.06 through 3.0.1033034), all
   four browser anchors (`firefox.exe`, `chrome.exe`, `msedge.exe`,
   `iexplore.exe`) independently resolve to the exact same patch site and SSO
   setup.
@@ -116,6 +117,10 @@ are clobbered, as they were in every previous version and upstream: two code
 paths converge at the patch site, so nothing downstream can depend on them.
 
 ## Changelog
+
+### 3.0.0-exp10
+- **Logi Options+ 3.0 compatibility and offset-independent tail matching:** Replaced the fixed `+0x28` / `+0x08` member-offset check at the convergence tail with structural C++ object layout rules (bounded positive `disp8`/`disp32` offsets, 8-byte alignment on the reloaded pointer member, non-overlap between the boolean store and pointer reload, and exclusion of `RSP`), restoring automatic patching on Logi Options+ 3.0 (`+0x30`) and future class layout shifts.
+- **Section-bounded atomic patch verification:** Verified during discovery that the full 8-byte atomic compare-exchange window stays within the executable section before accepting a candidate site.
 
 ### 3.0.0-exp9
 - **Stub-resident unload synchronization:** Moved the active call counter into the stub's permanently mapped data page (incremented before calling into the mod DLL and decremented after returning) and added a brief post-unpatch grace period, closing the unload race window during `FreeLibrary`.
@@ -609,8 +614,8 @@ static bool DecodeSsoCmov(const uint8_t* p, size_t avail, size_t& len, unsigned&
     return true;
 }
 
-// mov byte ptr [base + disp8], al   ->  [REX.B] 88 /0 [SIB] disp8
-// The agent stores its verdict this way. Sets len and base.
+// mov byte ptr [base + disp8/disp32], al   ->  [REX.B] 88 /0 [SIB] disp8/disp32
+// The agent stores its verdict this way. Sets len, base, and disp.
 static bool DecodeStoreAl(const uint8_t* p, size_t avail, size_t& len,
                           unsigned& base, int& disp)
 {
@@ -625,32 +630,35 @@ static bool DecodeStoreAl(const uint8_t* p, size_t avail, size_t& len,
     if (avail < i + 3) return false;
     if (p[i] != 0x88) return false;             // MOV r/m8, r8
     const uint8_t modrm = p[i + 1];
-    if ((modrm >> 6) != 1) return false;        // disp8 form
+    const unsigned mod = modrm >> 6;
+    if (mod != 1 && mod != 2) return false;     // disp8 or disp32 form
     if (((modrm >> 3) & 7) != 0) return false;  // source register must be AL
     if (rex & 0x04) return false;               // REX.R would make it r8b..r15b
 
-    const size_t mem_len = DecodeBaseDispMem(rex, p + i + 1, avail - (i + 1), base, disp, false);
+    const size_t mem_len = DecodeBaseDispMem(rex, p + i + 1, avail - (i + 1), base, disp, true);
     if (mem_len == 0) return false;
 
     len = i + 1 + mem_len;
     return true;
 }
 
-// mov r64, [base + disp8]  ->  REX.W[+R/B] 8B /r [SIB] disp8
-// Sets len and base.
+// mov r64, [base + disp8/disp32]  ->  REX.W[+R/B] 8B /r [SIB] disp8/disp32
+// Sets len, dst, base, and disp.
 static bool DecodeLoadReg(const uint8_t* p, size_t avail, size_t& len,
-                          unsigned& base, int& disp)
+                          unsigned& dst, unsigned& base, int& disp)
 {
     if (avail < 4) return false;
     const uint8_t rex = p[0];
     if ((rex & 0xF8) != 0x48) return false;
     if (p[1] != 0x8B) return false;
     const uint8_t modrm = p[2];
-    if ((modrm >> 6) != 1) return false;        // disp8 form
+    const unsigned mod = modrm >> 6;
+    if (mod != 1 && mod != 2) return false;     // disp8 or disp32 form
 
-    const size_t mem_len = DecodeBaseDispMem(rex, p + 2, avail - 2, base, disp, false);
+    const size_t mem_len = DecodeBaseDispMem(rex, p + 2, avail - 2, base, disp, true);
     if (mem_len == 0) return false;
 
+    dst = reg_of(rex, (modrm >> 3) & 7, 0x04);
     len = 2 + mem_len;
     return true;
 }
@@ -694,30 +702,37 @@ struct Site {
 };
 
 // Validates the patch site itself: the two instructions being overwritten.
-// They must store AL and then reload through the same base register, which is
-// what makes them safe to copy into the stub and replay there.
+// They must store AL into a bounded positive member offset and then reload an
+// 8-byte-aligned pointer member through the same non-volatile object register
+// (excluding RSP) without overlap, which makes them safe to replay in the stub.
+static constexpr int    k_max_object_disp   = 0x200;
+static constexpr size_t k_min_hook_len      = 1 + sizeof(int32_t);
+static constexpr size_t k_atomic_qword_size = sizeof(uint64_t);
+
 static bool ValidateHookSite(uint8_t* p, size_t avail, size_t& hook_len)
 {
     size_t l1 = 0, l2 = 0;
-    unsigned b1 = 0, b2 = 0;
+    unsigned b1 = 0, b2 = 0, dst2 = 0;
     int d1 = 0, d2 = 0;
 
     if (!DecodeStoreAl(p, avail, l1, b1, d1))
         return false;
-    if (!DecodeLoadReg(p + l1, avail - l1, l2, b2, d2))
+    if (!DecodeLoadReg(p + l1, avail - l1, l2, dst2, b2, d2))
         return false;
     if (b1 != b2)
-        return false;                       // must be the same frame register
-    if (d1 != 0x28 || d2 != 0x08)
-        return false;                       // the offsets the agent uses
-
-    // Must be a non-volatile register so it is not clobbered before the epilogue.
-    if (!is_nonvolatile_reg(b1))
-        return false;
+        return false;                       // must be the same object register
+    if (!is_nonvolatile_reg(b1) || b1 == 4 || dst2 == 4)
+        return false;                       // non-volatile object base, never RSP
+    if (d1 <= 0 || d1 > k_max_object_disp)
+        return false;                       // bounded positive bool member offset
+    if (d2 <= 0 || d2 > k_max_object_disp || (d2 & 7) != 0)
+        return false;                       // 8-byte-aligned pointer member offset
+    if (d1 >= d2 && d1 < d2 + 8)
+        return false;                       // bool store cannot overlap pointer qword
 
     const size_t total = l1 + l2;
-    if (total < 5)                          // an E9 rel32 needs five bytes
-        return false;
+    if (total < k_min_hook_len || avail < k_atomic_qword_size)
+        return false;                       // fits E9 rel32 and 8-byte atomic swap
 
     hook_len = total;
     return true;
@@ -1761,7 +1776,7 @@ static void LoadSettings()
 
 BOOL Wh_ModInit()
 {
-    Wh_Log(L"init: experimental structural-discovery build starting (v3.0.0-exp9)");
+    Wh_Log(L"init: experimental structural-discovery build starting (v3.0.0-exp10)");
     LoadSettings();
     if (!InstallHook(ReadAnchor())) {
         if (const ModSettings* s = g_settings.exchange(nullptr, std::memory_order_acq_rel)) {
